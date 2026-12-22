@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 static unsigned long long g_dirs = 0;
+static unsigned long long g_source_dir_stat_reused = 0;
 static unsigned long long g_copied = 0;
 static unsigned long long g_skipped = 0;
 static unsigned long long g_symlinks = 0;
@@ -44,17 +45,38 @@ static void maybe_progress(void) {
     }
 }
 
-static void sync_dir(const char *src_dir, const char *dst_dir) {
+/* The parent has already obtained the child directory's metadata.
+ * Reuse it instead of performing a second source lstat for every child.
+ * The source tree must remain stable while this tool runs. */
+static void sync_dir(const char *src_dir, const char *dst_dir,
+                     const struct stat *source_stat) {
     struct stat sd;
-    if (lstat(src_dir, &sd) != 0) {
+    if (source_stat != NULL) {
+        sd = *source_stat;
+        g_source_dir_stat_reused++;
+    } else if (lstat(src_dir, &sd) != 0) {
         fprintf(stderr, "ERR lstat dir %s: %s\n", src_dir, strerror(errno));
         g_errors++;
         return;
     }
-    if (mkdir(dst_dir, 0755) != 0 && errno != EEXIST) {
-        fprintf(stderr, "ERR mkdir %s: %s\n", dst_dir, strerror(errno));
+    if (!S_ISDIR(sd.st_mode)) {
+        fprintf(stderr, "ERR source is not a directory: %s\n", src_dir);
         g_errors++;
         return;
+    }
+    if (mkdir(dst_dir, 0755) != 0) {
+        if (errno != EEXIST) {
+            fprintf(stderr, "ERR mkdir %s: %s\n", dst_dir, strerror(errno));
+            g_errors++;
+            return;
+        }
+        /* Never traverse a pre-existing destination symlink as a directory. */
+        struct stat dd;
+        if (lstat(dst_dir, &dd) != 0 || !S_ISDIR(dd.st_mode)) {
+            fprintf(stderr, "ERR destination is not a physical directory: %s\n", dst_dir);
+            g_errors++;
+            return;
+        }
     }
     g_dirs++;
     maybe_progress();
@@ -67,7 +89,16 @@ static void sync_dir(const char *src_dir, const char *dst_dir) {
     }
 
     struct dirent *de;
-    while ((de = readdir(dp)) != NULL) {
+    for (;;) {
+        errno = 0;
+        de = readdir(dp);
+        if (de == NULL) {
+            if (errno != 0) {
+                fprintf(stderr, "ERR readdir %s: %s\n", src_dir, strerror(errno));
+                g_errors++;
+            }
+            break;
+        }
         if (de->d_name[0] == '.' &&
             (de->d_name[1] == '\0' || (de->d_name[1] == '.' && de->d_name[2] == '\0'))) {
             continue;
@@ -90,7 +121,7 @@ static void sync_dir(const char *src_dir, const char *dst_dir) {
         }
 
         if (S_ISDIR(st.st_mode)) {
-            sync_dir(sp, dpth);
+            sync_dir(sp, dpth, &st);
         } else if (S_ISLNK(st.st_mode)) {
             char target[PATH_MAX];
             ssize_t tl = readlink(sp, target, sizeof(target) - 1);
@@ -216,11 +247,12 @@ int main(int argc, char **argv) {
         g_started = monotonic_seconds();
         fprintf(stderr, "FASTCOPY_START source=%s destination=%s\n", argv[2], argv[3]);
         fflush(stderr);
-        sync_dir(argv[2], argv[3]);
+        sync_dir(argv[2], argv[3], NULL);
         printf("FASTCOPY_DONE dirs=%llu copied=%llu skipped=%llu symlinks=%llu errors=%llu "
-               "copied_bytes=%llu skipped_bytes=%llu elapsed_s=%.1f\n",
+               "copied_bytes=%llu skipped_bytes=%llu elapsed_s=%.1f source_dir_stat_reused=%llu\n",
                g_dirs, g_copied, g_skipped, g_symlinks, g_errors,
-               g_bytes_copied, g_bytes_skipped, monotonic_seconds() - g_started);
+               g_bytes_copied, g_bytes_skipped, monotonic_seconds() - g_started,
+               g_source_dir_stat_reused);
         return g_errors == 0 ? 0 : 1;
     }
     fprintf(stderr, "Usage:\n  %s --sync-tree <src_dir> <dst_dir>\n  %s --umount [-f] <mountpoint>\n", argv[0], argv[0]);

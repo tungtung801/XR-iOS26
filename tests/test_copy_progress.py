@@ -122,3 +122,74 @@ class NativeFastCopyTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("ERR lstat dir", result.stderr)
         self.assertIn("errors=1", result.stdout)
+
+    def test_directory_metadata_reuse_fresh_and_resumed(self):
+        # This checks avoided source-side lookups, not wall-clock throughput.
+        with tempfile.TemporaryDirectory() as directory:
+            source, target = Path(directory) / "source", Path(directory) / "target"
+            source.mkdir()
+            group = source / "parent"
+            group.mkdir()
+            for index in range(128):
+                leaf = group / f"leaf-{index}"
+                leaf.mkdir()
+                (leaf / "file").write_bytes(f"fixture {index}".encode())
+            group.chmod(0o750)
+            timestamp = 1700000000987654321
+            os.utime(group, ns=(timestamp, timestamp))
+            command = [str(self.executable), "--sync-tree", str(source), str(target)]
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("dirs=130 copied=128 skipped=0", result.stdout)
+            self.assertIn("source_dir_stat_reused=129", result.stdout)
+            self.assertEqual((target / "parent").stat().st_mode & 0o777, 0o750)
+            self.assertEqual((target / "parent").stat().st_mtime_ns, timestamp)
+            self.assertEqual((target / "parent/leaf-127/file").read_bytes(), b"fixture 127")
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("dirs=130 copied=0 skipped=128", result.stdout)
+            self.assertIn("source_dir_stat_reused=129", result.stdout)
+
+    def test_destination_root_symlink_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, target, outside = root / "source", root / "target", root / "outside"
+            source.mkdir()
+            outside.mkdir()
+            (source / "file").write_bytes(b"must not copy")
+            target.symlink_to(outside, target_is_directory=True)
+            result = subprocess.run([str(self.executable), "--sync-tree", str(source), str(target)],
+                                    capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("destination is not a physical directory", result.stderr)
+            self.assertTrue(target.is_symlink())
+            self.assertEqual(list(outside.iterdir()), [])
+
+    def test_nested_destination_symlink_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, target, outside = root / "source", root / "target", root / "outside"
+            (source / "dir").mkdir(parents=True)
+            target.mkdir()
+            outside.mkdir()
+            (source / "dir/file").write_bytes(b"must not copy")
+            (target / "dir").symlink_to(outside, target_is_directory=True)
+            result = subprocess.run([str(self.executable), "--sync-tree", str(source), str(target)],
+                                    capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("destination is not a physical directory", result.stderr)
+            self.assertTrue((target / "dir").is_symlink())
+            self.assertEqual(list(outside.iterdir()), [])
+
+    def test_source_root_symlink_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, target, link = root / "source", root / "target", root / "link"
+            source.mkdir()
+            (source / "file").write_bytes(b"must not copy")
+            link.symlink_to(source, target_is_directory=True)
+            result = subprocess.run([str(self.executable), "--sync-tree", str(link), str(target)],
+                                    capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("source is not a directory", result.stderr)
+            self.assertFalse(target.exists())
