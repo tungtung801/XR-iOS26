@@ -17,14 +17,17 @@ import time
 from pathlib import Path
 
 from .apfs_role import BLOCK_SIZE
+from .install_timing import phase
 from .ramdisk_deploy import build_ssh_opts, select_usbmux_device
 from .system_plan import TARGETS
+from .transfer_io import drain_transfer
 from .volume_check import IDENTITY_COMMAND, VOLUME_COMMAND, assess, parse_volumes
 
 MOUNTS = {"XR26-System": "/mnt9", "XR26-SysOS": "/mnt10", "XR26-AppOS": "/mnt11"}
 EXPECTED_DEVICES = {"XR26-System": "/dev/disk1s9", "XR26-SysOS": "/dev/disk1s10",
                     "XR26-AppOS": "/dev/disk1s11"}
 ORDER = ("XR26-SysOS", "XR26-AppOS", "XR26-System")
+IMAGE_TRANSFER_TIMEOUT = 3600
 
 
 def _progress(label: str, done: int, total: int, started: float, *, final: bool = False,
@@ -352,10 +355,12 @@ class USBRemote:
         local = local_prefix.open("rb") if local_prefix else None
         started = time.monotonic()
         done = 0
-        process = subprocess.Popen(["ssh", *self.options, f"/bin/cat {_quote(path)}"],
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
-            while chunk := process.stdout.read(8 * 1024**2):
+            process = subprocess.Popen(["ssh", *self.options, f"/bin/cat {_quote(path)}"],
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+            def consume(chunk):
+                nonlocal done
                 digest.update(chunk)
                 done += len(chunk)
                 if done > total:
@@ -364,8 +369,9 @@ class USBRemote:
                     local_digest.update(local.read(len(chunk)))
                 if done == total or done % (64 * 1024**2) < len(chunk):
                     _progress(f"Verify saved {Path(path).name}", done, total, started)
-            stderr = process.stderr.read()
-            if process.wait(timeout=3600):
+
+            status, stderr = drain_transfer(process, timeout=IMAGE_TRANSFER_TIMEOUT, on_stdout=consume)
+            if status:
                 raise RuntimeError(f"Image readback failed: {path}\n{stderr.decode(errors='replace')}")
             if local is not None and digest.digest() != local_digest.digest():
                 raise ValueError(f"Saved partial image does not match the selected source prefix: {path}; saved bytes preserved")
@@ -374,11 +380,6 @@ class USBRemote:
         finally:
             if local is not None:
                 local.close()
-            if process.poll() is None:
-                process.kill()
-                process.wait()
-            process.stdout.close()
-            process.stderr.close()
 
     def _image_exists(self, path: str) -> bool:
         output = self.run(f"[ -f {_quote(path)} ] && echo YES || echo NO").strip()
@@ -406,64 +407,73 @@ class USBRemote:
             raise ValueError(f"Source image is empty: {source}")
         strict = getattr(self, "verify_transfers", True)
         if self._image_exists(destination):
-            if strict:
-                print(f"Found staged image {destination}; checking it for reuse", flush=True)
-                size, digest = self._read_image_hash(destination, total)
-            else:
-                size, digest = self._remote_image_size(destination), None
-            if size != total or (strict and digest != expected_sha384):
-                raise ValueError(f"Staged image does not match the selected IPSW: {destination}; saved bytes preserved")
+            with phase("verify_existing_image", planned_bytes=total,
+                       verification="sha384" if strict else "size"):
+                if strict:
+                    print(f"Found staged image {destination}; checking it for reuse", flush=True)
+                    size, digest = self._read_image_hash(destination, total)
+                else:
+                    size, digest = self._remote_image_size(destination), None
+                if size != total or (strict and digest != expected_sha384):
+                    raise ValueError(f"Staged image does not match the selected IPSW: {destination}; saved bytes preserved")
             print(f"Reusing staged {source.name}; no upload required", flush=True)
             return
         offset = 0
         if self._image_exists(partial):
-            if strict:
-                print(f"Checking saved partial upload {partial}", flush=True)
-                offset, prefix_hash = self._read_image_hash(partial, total, local_prefix=source)
-            else:
-                offset, prefix_hash = self._remote_image_size(partial), None
-            if offset > total:
-                raise ValueError(f"Saved partial image is larger than source: {partial}")
-            if offset == total:
-                if strict and prefix_hash != expected_sha384:
+            with phase("verify_existing_partial", verification="sha384" if strict else "size"):
+                if strict:
+                    print(f"Checking saved partial upload {partial}", flush=True)
+                    offset, prefix_hash = self._read_image_hash(partial, total, local_prefix=source)
+                else:
+                    offset, prefix_hash = self._remote_image_size(partial), None
+                if offset > total:
+                    raise ValueError(f"Saved partial image is larger than source: {partial}")
+                if offset == total and strict and prefix_hash != expected_sha384:
                     raise ValueError(f"Complete partial image SHA-384 mismatch: {partial}")
+            if offset == total:
                 self.run(f"/bin/mv {_quote(partial)} {_quote(destination)}")
                 print(f"Reusing complete partial upload {source.name}; no upload required", flush=True)
                 return
         print(f"Uploading {source.name} to {destination} ({total / 2**30:.2f} GiB) from {offset / 2**20:,.1f} MiB", flush=True)
         started = time.monotonic()
         if offset < total:
-            redirect = ">>" if offset else ">"
-            process = subprocess.Popen(["ssh", *self.options, f"/bin/cat {redirect} {_quote(partial)}"],
-                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            done = offset
-            try:
-                with source.open("rb") as stream:
+            with phase("upload_stream", planned_bytes=total - offset):
+                redirect = ">>" if offset else ">"
+                # Give SSH the already-positioned file descriptor directly.
+                # This avoids copying every chunk through a Python-owned pipe.
+                with source.open("rb", buffering=0) as stream:
                     stream.seek(offset)
-                    while chunk := stream.read(8 * 1024**2):
-                        process.stdin.write(chunk)
-                        done += len(chunk)
-                        if done == total or done % (64 * 1024**2) < len(chunk):
+                    process = subprocess.Popen(["ssh", *self.options, f"/bin/cat {redirect} {_quote(partial)}"],
+                                               stdin=stream, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    last_reported = offset
+
+                    def report():
+                        nonlocal last_reported
+                        # The inherited file description has a shared offset.
+                        # Progress means bytes read by SSH, not committed remotely.
+                        done = stream.tell()
+                        if done > total:
+                            raise ValueError(f"Source image grew during upload: {source}")
+                        if done > last_reported and (done == total or done - last_reported >= 64 * 1024**2):
                             _progress(f"Upload {source.name}", done, total, started, start_bytes=offset)
-                process.stdin.close()
-                stderr = process.stderr.read()
-                if process.wait(timeout=3600):
-                    raise RuntimeError(f"Image upload failed: {source.name}\n{stderr.decode(errors='replace')}")
-                _progress(f"Upload {source.name}", done, total, started, final=True, start_bytes=offset)
-            finally:
-                if process.poll() is None:
-                    process.kill()
-                    process.wait()
-                process.stdin.close()
-                process.stdout.close()
-                process.stderr.close()
-        if strict:
-            print(f"Reading back {destination} ({total / 2**30:.2f} GiB)")
-            size, digest = self._read_image_hash(partial, total)
-        else:
-            size, digest = self._remote_image_size(partial), None
-        if size != total or (strict and digest != expected_sha384):
-            raise ValueError(f"Device image readback mismatch: {destination}; partial file preserved")
+                            last_reported = done
+
+                    status, stderr = drain_transfer(process, timeout=IMAGE_TRANSFER_TIMEOUT, on_tick=report)
+                    if status:
+                        raise RuntimeError(f"Image upload failed: {source.name}\n{stderr.decode(errors='replace')}")
+                    done = stream.tell()
+                    if done != total:
+                        raise ValueError(f"SSH did not consume the expected source length: {source}; partial file preserved")
+                    _progress(f"Upload {source.name}", done, total, started, final=True, start_bytes=offset)
+        with phase("verify_uploaded_image", planned_bytes=total,
+                   verification="sha384" if strict else "size"):
+            if strict:
+                print(f"Reading back {destination} ({total / 2**30:.2f} GiB)")
+                size, digest = self._read_image_hash(partial, total)
+            else:
+                size, digest = self._remote_image_size(partial), None
+            if size != total or (strict and digest != expected_sha384):
+                raise ValueError(f"Device image readback mismatch: {destination}; partial file preserved")
         self.run(f"/bin/mv {_quote(partial)} {_quote(destination)}")
 
     def sync_image(self, staged: str, destination: str) -> str:
@@ -476,10 +486,11 @@ class USBRemote:
                                    f"/sbin/mount_hfs -o ro {_quote(source_dev)} /mnt1")
             source_mounted = True
             print(f"Syncing staged image tree {staged} -> {destination}; this can take several minutes", flush=True)
-            result = self.run(f"/usr/local/bin/xr26_fastcopy --sync-tree /mnt1 {_quote(destination)}",
-                              timeout=7200)
-            if not re.search(r"\berrors=0\b", result):
-                raise ValueError(f"Fastcopy did not report zero errors: {destination}")
+            with phase("fastcopy"):
+                result = self.run(f"/usr/local/bin/xr26_fastcopy --sync-tree /mnt1 {_quote(destination)}",
+                                  timeout=7200)
+                if not re.search(r"\berrors=0\b", result):
+                    raise ValueError(f"Fastcopy did not report zero errors: {destination}")
             print(f"Finished syncing {destination}", flush=True)
             return result
         finally:
@@ -513,6 +524,7 @@ def _layout(remote) -> tuple[dict[str, str], dict]:
     return volumes, result
 
 
+@phase("populate_total")
 def populate(plan: dict, remote) -> dict:
     """Populate only the three named XR26 volumes after live identity checks."""
     volumes, before = _layout(remote)
@@ -562,25 +574,30 @@ def populate(plan: dict, remote) -> dict:
             staged = stage_mount + "/_xr26_stage/" + name + ".dmg"
             if existing != expected_synced:
                 remote.run(f"/bin/cat > {_quote(marker)}", _marker_content(name, record["sha384"], "in_progress"))
-                remote.upload_verified(Path(record["image"]), staged, record["sha384"])
-                remote.sync_image(staged, mount)
+                with phase("stage_image", volume=name):
+                    remote.upload_verified(Path(record["image"]), staged, record["sha384"])
+                with phase("sync_image", volume=name):
+                    remote.sync_image(staged, mount)
                 remote.run(f"/bin/cat > {_quote(marker)}", _marker_content(name, record["sha384"], "files_synced"))
             else:
                 print(f"Resume: {name} files are synced; finishing cleanup", flush=True)
-            remote.run(f"/bin/rm -f {_quote(staged)} {_quote(staged + '.partial')}")
-            remote.run(f"/bin/cat > {_quote(marker)}", _marker_content(name, record["sha384"], "complete"))
+            with phase("volume_cleanup", volume=name):
+                remote.run(f"/bin/rm -f {_quote(staged)} {_quote(staged + '.partial')}")
+                remote.run(f"/bin/cat > {_quote(marker)}", _marker_content(name, record["sha384"], "complete"))
             completed.append(name)
     finally:
         cleanup_errors = []
         for name in reversed(mounted):
             try:
-                remote.run(f"/usr/local/bin/xr26_fastcopy --umount {_quote(MOUNTS[name])}", timeout=120)
+                with phase("unmount_target", volume=name):
+                    remote.run(f"/usr/local/bin/xr26_fastcopy --umount {_quote(MOUNTS[name])}", timeout=120)
             except Exception as error:
                 cleanup_errors.append(f"{name}: {error}")
     if cleanup_errors:
         raise RuntimeError("目标卷安全卸载失败: " + "; ".join(cleanup_errors))
     for name, device in EXPECTED_DEVICES.items():
-        remote.run(f"/sbin/fsck_apfs -q -y {_quote(device)}", timeout=1200)
+        with phase("check_filesystem", volume=name):
+            remote.run(f"/sbin/fsck_apfs -q -y {_quote(device)}", timeout=1200)
     final_volumes, final = _layout(remote)
     if final["native_volumes"] != native_before or any(
             final_volumes.get(name) != device for name, device in EXPECTED_DEVICES.items()):
