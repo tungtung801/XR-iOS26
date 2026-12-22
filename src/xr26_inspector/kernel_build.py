@@ -15,6 +15,7 @@ from pathlib import Path
 
 from .audio_kext_transplant import transplant as transplant_audio_kexts
 from .config import load, save
+from .checkpoints import verified_outputs_match
 from .display_transplant import transplant
 from .source_boot import digest
 
@@ -183,9 +184,9 @@ def build(xr_dir: Path, ipad_dir: Path, phone_dir: Path, output: Path, ipsw_tool
     output.mkdir(parents=True, exist_ok=True)
     report_path = output / "kernel-build.json"
     old = load(report_path) if not force else {}
-    if (old.get("final_sha256") == FINAL_SHA256 and (output / "KernelCache.macho").is_file()
-            and digest(output / "KernelCache.macho") == FINAL_SHA256
-            and (output / "KernelCache.im4p").is_file()):
+    if (old.get("final_sha256") == FINAL_SHA256
+            and verified_outputs_match(output, old, ("KernelCache.macho", "KernelCache.im4p"),
+                                       pinned={"KernelCache.macho": FINAL_SHA256}, digest=digest)):
         return {**old, "reused": True}
     if digest(ipad_raw) != BASE_SHA256:
         raise ValueError("iPad A12 23A355 KernelCache 原始载荷哈希不符")
@@ -255,9 +256,8 @@ def build_maintenance(ipad_dir: Path, output: Path, ipsw_tool: Path,
     report_path = output / "kernel-build.json"
     old = load(report_path) if not force else {}
     if (old.get("final_sha256") == MAINTENANCE_SHA256
-            and (output / "KernelCache.macho").is_file()
-            and digest(output / "KernelCache.macho") == MAINTENANCE_SHA256
-            and (output / "KernelCache.im4p").is_file()):
+            and verified_outputs_match(output, old, ("KernelCache.macho", "KernelCache.im4p"),
+                                       pinned={"KernelCache.macho": MAINTENANCE_SHA256}, digest=digest)):
         return {**old, "reused": True}
     if digest(ipad_raw) != BASE_SHA256:
         raise ValueError("iPad A12 23A355 KernelCache 原始载荷哈希不符")

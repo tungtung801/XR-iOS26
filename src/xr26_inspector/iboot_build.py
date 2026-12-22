@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 
 from .config import load, save
+from .checkpoints import verified_outputs_match
 from .source_boot import digest
 
 STOCK_SHA256 = "8d748ce2190a5889ecd4933bd212f90d1308d44d8cee1880ed92b4bbeb057753"
@@ -67,9 +68,9 @@ def build(stock_dir: Path, output: Path, img4_tool: Path, *, force: bool = False
     report_path = output / "iboot-build.json"
     old = load(report_path) if not force else {}
     if (old.get("stock_sha256") == STOCK_SHA256 and old.get("patched_sha256") == EXPECTED_SHA256
-            and all((output / name).is_file() and digest(output / name) == value
-                    for name, value in old.get("files", {}).items())
-            and len(old.get("files", {})) == 3):
+            and verified_outputs_match(output, old, ("iBSS.raw", "iBEC.raw", "iBEC.im4p"),
+                                       pinned={"iBSS.raw": EXPECTED_SHA256, "iBEC.raw": EXPECTED_SHA256},
+                                       digest=digest)):
         return {**old, "reused": True}
     for name in ("iBSS", "iBEC"):
         original = stock_dir / f"{name}.raw"
@@ -103,9 +104,9 @@ def build_maintenance(stock_dir: Path, output: Path, img4_tool: Path,
     report_path = output / "iboot-build.json"
     old = load(report_path) if not force else {}
     if (old.get("boot_args") == MAINTENANCE_BOOT_ARGS.decode()
-            and all((output / name).is_file() and digest(output / name) == value
-                    for name, value in old.get("files", {}).items())
-            and len(old.get("files", {})) == 3):
+            and old.get("stock_sha256") == STOCK_SHA256
+            and verified_outputs_match(output, old, ("iBSS.raw", "iBEC.raw", "iBEC.im4p"),
+                                       pinned={}, digest=digest)):
         return {**old, "reused": True}
     for name in ("iBSS", "iBEC"):
         original = stock_dir / f"{name}.raw"

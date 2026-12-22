@@ -1,6 +1,7 @@
 """Generic disk SSH tools, TrustCache and on-device idempotent staging."""
 import hashlib
 import re
+import sys
 import struct
 import tempfile
 import unittest
@@ -63,6 +64,7 @@ class DiskSSHTests(unittest.TestCase):
     def payloads(self):
         return disk_ssh.extract_payload(self.archive, self.root / "extracted")
 
+    @unittest.skipUnless(sys.platform == "darwin", "Requires macOS codesign")
     def test_archive_extraction_is_pinned_and_never_installs_bundled_private_key(self):
         payloads = self.payloads()
         self.assertEqual(set(payloads), set(disk_ssh.BINARIES))
@@ -75,6 +77,7 @@ class DiskSSHTests(unittest.TestCase):
             disk_ssh.extract_payload(tampered, self.root / "should-not-exist")
         self.assertFalse((self.root / "should-not-exist").exists())
 
+    @unittest.skipUnless(sys.platform == "darwin", "Requires macOS codesign")
     def test_actual_ssh_cdhashes_are_merged_into_disk_trustcache(self):
         payloads = self.payloads()
         empty = struct.pack("<I16sI", 2, b"\0" * 16, 0)
@@ -93,6 +96,7 @@ class DiskSSHTests(unittest.TestCase):
         self.assertEqual(missing_cdhashes(output, payloads), [])
         self.assertIn(extra, output.read_bytes())
 
+    @unittest.skipUnless(sys.platform == "darwin", "Requires macOS codesign")
     def test_staging_uses_current_public_key_and_generates_one_device_host_key(self):
         payloads = self.payloads()
         tc = self.root / "tc.bin"
@@ -118,6 +122,7 @@ class DiskSSHTests(unittest.TestCase):
         for name in disk_ssh.BINARIES:
             self.assertEqual(remote.files["/mnt9/" + name], payloads[name].read_bytes())
 
+    @unittest.skipUnless(sys.platform == "darwin", "Requires macOS codesign")
     def test_staging_also_installs_source_built_data_receiver(self):
         payloads = self.payloads()
         receiver = self.root / "xr26_receive"
@@ -134,6 +139,7 @@ class DiskSSHTests(unittest.TestCase):
         self.assertIn(disk_ssh.RECEIVER, result["files_written"])
         self.assertEqual(remote.files["/mnt9/" + disk_ssh.RECEIVER], receiver.read_bytes())
 
+    @unittest.skipUnless(sys.platform == "darwin", "Requires macOS codesign")
     def test_mismatched_trustcache_or_mount_blocks_before_device_file_writes(self):
         payloads = self.payloads()
         tc = self.root / "tc.bin"
@@ -153,6 +159,7 @@ class DiskSSHTests(unittest.TestCase):
                 disk_ssh.stage(remote, 123, self.root / "key", payloads, tc)
         self.assertEqual(remote.files, {})
 
+    @unittest.skipUnless(sys.platform == "darwin", "Requires macOS codesign")
     def test_symlink_target_is_rejected_before_overwriting(self):
         payloads = self.payloads()
         tc = self.root / "tc.bin"

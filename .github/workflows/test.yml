@@ -20,24 +20,37 @@ jobs:
         run: |
           python - <<'PY'
           import glob
+          from pathlib import Path
           import zipfile
           wheel = glob.glob('dist/*.whl')[0]
           with zipfile.ZipFile(wheel) as archive:
               names = archive.namelist()
-          assert len([name for name in names if name.startswith('xr26_inspector/runtime/')]) == 5
-          assert len([name for name in names if name.startswith('xr26_inspector/device/')]) == 4
-          assert 'xr26_inspector/device/xr26_maintenance_init.c' in names
-          assert 'xr26_inspector/device/xr26_maintenance_init.entitlements.plist' in names
-          assert len([name for name in names if name.startswith('xr26_inspector/overlays/')]) == 1
+          # Check the entire package-data inventory against the source tree,
+          # rather than obsolete counts from older builds.
+          root = Path('src')
+          for folder, patterns in {
+              'runtime': ('*.m', '*.tbd'),
+              'device': ('*.c', '*.plist', '*.sh'),
+              'overlays': ('*.c',),
+              'vendor': ('*.tar.gz',),
+          }.items():
+              prefix = f'xr26_inspector/{folder}/'
+              expected = {p.relative_to(root).as_posix()
+                          for pattern in patterns
+                          for p in (root / prefix).glob(pattern) if p.is_file()}
+              actual = {name for name in names if name.startswith(prefix) and not name.endswith('/')}
+              assert expected and actual == expected, (folder, expected - actual, actual - expected)
           assert 'xr26_inspector/bootchain_build.py' in names
           assert 'xr26_inspector/kernel_build.py' in names
           assert 'xr26_inspector/ramdisk_build.py' in names
           assert 'xr26_inspector/vendor/ssh-minimal.tar.gz' in names
           assert not any(name.endswith(('.ipsw', '.dmg', '.img4', '.im4p', '.dylib')) for name in names)
           import io, tarfile
-          payload = archive.read('xr26_inspector/vendor/ssh-minimal.tar.gz')
+          with zipfile.ZipFile(wheel) as archive:
+              payload = archive.read('xr26_inspector/vendor/ssh-minimal.tar.gz')
           with tarfile.open(fileobj=io.BytesIO(payload), mode='r:gz') as tar:
               assert {item.name for item in tar.getmembers() if item.isfile()} == {
+                  'bin/sh',
                   'usr/local/bin/dropbear',
                   'usr/local/bin/dropbearkey',
                   'private/etc/dropbear/dropbear_rsa_host_key',

@@ -1,18 +1,26 @@
+import os
 import platform
 import shutil
 import subprocess
 from pathlib import Path
 
 
+NOT_FOUND = "not found"
+
+
+def _executable(path: Path) -> bool:
+    return path.is_file() and os.access(path, os.X_OK)
+
+
 def _which(name: str) -> str:
-    if name in {"ipsw", "img4", "tsschecker"}:
+    if platform.system() == "Darwin" and name in {"ipsw", "img4", "tsschecker"}:
         checkout = Path(__file__).resolve().parents[2] / "bin" / name
-        if checkout.is_file():
+        if _executable(checkout):
             return str(checkout)
-    if name == "usbliter8ctl":
+    if platform.system() == "Darwin" and name == "usbliter8ctl":
         for folder in (Path("/Applications"), Path.home() / "Applications", Path.home() / "Desktop"):
             candidate = folder / "usbliter8 remote.app/Contents/Resources/Tools/usbliter8ctl"
-            if candidate.is_file():
+            if _executable(candidate):
                 return str(candidate)
     extra = ["/opt/local/bin", "/opt/homebrew/bin", "/usr/local/bin"]
     found = shutil.which(name)
@@ -20,9 +28,9 @@ def _which(name: str) -> str:
         return found
     for d in extra:
         p = Path(d) / name
-        if p.is_file():
+        if _executable(p):
             return str(p)
-    return "not found"
+    return NOT_FOUND
 
 
 def check(folder: Path) -> dict:

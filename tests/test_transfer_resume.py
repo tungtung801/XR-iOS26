@@ -1,6 +1,7 @@
 """Exercise the real file transfer protocol with local sh processes as SSH."""
 import hashlib
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -83,6 +84,7 @@ class TransferResumeTests(unittest.TestCase):
         self.assertEqual(len(self.writes()), 1)
         self.assertNotIn(">>", self.writes()[0])
 
+    @unittest.skipUnless(sys.platform == "darwin", "Requires macOS /usr/sbin/mtree")
     def test_fast_resume_reuses_complete_image_without_reading_bytes(self):
         self.remote.verify_transfers = False
         self.target.write_bytes(self.data)
@@ -91,6 +93,7 @@ class TransferResumeTests(unittest.TestCase):
         self.assertEqual(self.writes(), [])
         self.assertFalse(any(cmd.startswith("/bin/cat ") for cmd in self.commands))
 
+    @unittest.skipUnless(sys.platform == "darwin", "Requires macOS /usr/sbin/mtree")
     def test_fast_resume_counts_partial_using_mtree_and_appends_without_readback(self):
         self.remote.verify_transfers = False
         self.partial.write_bytes(self.data[:4097])
@@ -100,6 +103,7 @@ class TransferResumeTests(unittest.TestCase):
         self.assertEqual(len(self.writes()), 1)
         self.assertIn(">>", self.writes()[0])
 
+    @unittest.skipUnless(sys.platform == "darwin", "Requires macOS /usr/sbin/mtree")
     def test_fast_transfer_still_rejects_wrong_size(self):
         self.remote.verify_transfers = False
         self.target.write_bytes(b"short")

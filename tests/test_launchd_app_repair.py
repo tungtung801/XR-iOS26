@@ -5,6 +5,7 @@ import hashlib
 import plistlib
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -42,6 +43,7 @@ class FakeRemote:
         return self.files[command.removeprefix("/bin/cat ")]
 
 
+@unittest.skipUnless(sys.platform == "darwin", "Requires macOS codesign")
 class LaunchdAppRepairTests(unittest.TestCase):
     def fixture(self, root: Path) -> tuple[Path, Path, dict, Path]:
         mounted = root / "mounted"

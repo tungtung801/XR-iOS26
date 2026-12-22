@@ -5,9 +5,11 @@ import subprocess
 import hashlib
 from datetime import datetime, timezone
 
-from .env_check import _which
+from .env_check import NOT_FOUND, _which
+from .config import TARGETS
 
-EXPECTED = {"ProductType": "iPhone11,8", "ProductVersion": "18.7.12", "BuildVersion": "22H390"}
+EXPECTED = {"ProductType": "iPhone11,8", "ProductVersion": TARGETS["xr"][1],
+            "BuildVersion": TARGETS["xr"][2]}
 
 
 def _run(command: list[str]) -> subprocess.CompletedProcess[str]:
@@ -17,8 +19,11 @@ def _run(command: list[str]) -> subprocess.CompletedProcess[str]:
 def inspect() -> dict:
     id_tool = _which("idevice_id")
     info_tool = _which("ideviceinfo")
-    if "未发现" in (id_tool, info_tool):
-        return {"ready": False, "reason": "缺少 idevice_id 或 ideviceinfo"}
+    missing = [name for name, path in (("idevice_id", id_tool), ("ideviceinfo", info_tool))
+               if path == NOT_FOUND]
+    if missing:
+        return {"ready": False, "reason": "Missing host tools: " + ", ".join(missing),
+                "missing_tools": missing}
     try:
         found = _run([id_tool, "-l"])
     except (OSError, subprocess.TimeoutExpired):
@@ -45,5 +50,13 @@ def inspect() -> dict:
         result[key] = query.stdout.strip()
     mismatches = [key for key, value in EXPECTED.items() if result[key] != value]
     result["ready"] = not mismatches
-    result["reason"] = "机型、版本和构建号匹配" if not mismatches else "不匹配: " + ", ".join(mismatches)
+    result["expected"] = EXPECTED.copy()
+    result["mismatches"] = {key: {"actual": result[key], "expected": EXPECTED[key]}
+                            for key in mismatches}
+    if mismatches:
+        result["reason"] = ("Unsupported baseline: " + ", ".join(
+            f"{key}={result[key]} (expected {EXPECTED[key]})" for key in mismatches)
+            + ". Do not flash this installation; the XR26 route requires the exact native baseline.")
+    else:
+        result["reason"] = "Model, version and build match; native volume layout and recovery readiness still unverified."
     return result

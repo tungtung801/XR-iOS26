@@ -19,12 +19,18 @@ IMAGE_TYPES = {
 }
 
 
-def _digest(path: Path, algorithm: str) -> str:
-    result = hashlib.new(algorithm)
+def _digests(path: Path, *algorithms: str) -> dict[str, str]:
+    """Calculate all requested hashes during a single sequential read."""
+    results = {algorithm: hashlib.new(algorithm) for algorithm in algorithms}
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(8 * 1024**2), b""):
-            result.update(chunk)
-    return result.hexdigest()
+            for result in results.values():
+                result.update(chunk)
+    return {algorithm: result.hexdigest() for algorithm, result in results.items()}
+
+
+def _digest(path: Path, algorithm: str) -> str:
+    return _digests(path, algorithm)[algorithm]
 
 
 def extract_image(kind: str, config: dict, output_root: Path, ipsw_tool: Path,
@@ -75,11 +81,15 @@ def extract_image(kind: str, config: dict, output_root: Path, ipsw_tool: Path,
         subprocess.run([str(ipsw_tool), "fw", "aea", str(wrapper), "--output", str(folder), "--no-color"], check=True)
     if not image.is_file():
         raise FileNotFoundError(f"解密后镜像缺失: {image}")
-    actual = _digest(image, "sha384")
+    # Plain images and their wrappers are the same file. Avoid a second full
+    # disk read while retaining both report digests and the manifest check.
+    hashes = _digests(image, "sha384") if encrypted else _digests(image, "sha384", "sha256")
+    actual = hashes["sha384"]
     if actual != expected_sha384:
         raise ValueError(f"解密镜像 SHA-384 与 IPSW BuildManifest 不符: {image}")
     report = {"kind": kind, "ipsw": str(ipsw), "member": member,
-              "wrapper": str(wrapper), "wrapper_sha256": _digest(wrapper, "sha256"),
+              "wrapper": str(wrapper),
+              "wrapper_sha256": _digest(wrapper, "sha256") if encrypted else hashes["sha256"],
               "image": str(image), "sha384": actual, "manifest_sha384_verified": True}
     save(report_path, report)
     return {**report, "reused": False}

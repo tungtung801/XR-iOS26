@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .config import load, save
+from .checkpoints import verified_outputs_match
 from .source_boot import digest
 
 STOCK_SHA256 = "a62d565e5c7537a7aca96b5cce89f6f1111ca48a3b06c179cf0ee570bc6be269"
@@ -205,8 +206,8 @@ def build(stock_dir: Path, output: Path, ipsw_tool: Path, img4_tool: Path,
     report_path = output / "devicetree-build.json"
     old = load(report_path) if not force else {}
     if (old.get("stock_sha256") == STOCK_SHA256 and old.get("patched_sha256") == EXPECTED_SHA256
-            and all((output / name).is_file() and digest(output / name) == value
-                    for name, value in old.get("files", {}).items()) and len(old.get("files", {})) == 2):
+            and verified_outputs_match(output, old, ("DeviceTree.dtb", "DeviceTree.im4p"),
+                                       pinned={"DeviceTree.dtb": EXPECTED_SHA256}, digest=digest)):
         return {**old, "reused": True}
     raw = output / "DeviceTree.dtb"
     raw.write_bytes(patch_stock((stock_dir / "DeviceTree.raw").read_bytes()))
@@ -236,8 +237,8 @@ def build_maintenance(stock_dir: Path, output: Path, ipsw_tool: Path, img4_tool:
     report_path = output / "devicetree-build.json"
     old = load(report_path) if not force else {}
     if (old.get("patched_sha256") == MAINTENANCE_SHA256
-            and all((output / name).is_file() and digest(output / name) == value
-                    for name, value in old.get("files", {}).items()) and len(old.get("files", {})) == 2):
+            and verified_outputs_match(output, old, ("DeviceTree.dtb", "DeviceTree.im4p"),
+                                       pinned={"DeviceTree.dtb": MAINTENANCE_SHA256}, digest=digest)):
         return {**old, "reused": True}
     raw = output / "DeviceTree.dtb"
     raw.write_bytes(patch_maintenance_stock((stock_dir / "DeviceTree.raw").read_bytes()))
