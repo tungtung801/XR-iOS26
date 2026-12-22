@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import plistlib
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -28,6 +29,28 @@ def _entitlements(binary: Path) -> dict:
     return plistlib.loads(subprocess.check_output([ldid, "-e", str(binary)]))
 
 
+def uuid_count(binary: Path) -> int:
+    commands = subprocess.check_output(["otool", "-l", str(binary)], text=True)
+    return len(re.findall(r"(?m)^\s*cmd LC_UUID\s*$", commands))
+
+
+def require_uuid(binary: Path) -> None:
+    if uuid_count(binary) != 1:
+        raise ValueError(f"Early boot executable must contain exactly one LC_UUID: {binary.name}")
+
+
+def compile_mount(source: Path, original: Path, output: Path, sdk: str) -> None:
+    subprocess.run(["xcrun", "--sdk", "iphoneos", "clang", "-target", "arm64e-apple-ios18.0",
+                    "-isysroot", sdk, "-O2", "-Wall", "-Wextra", "-Werror",
+                    str(source), "-framework", "CoreFoundation", "-framework", "IOKit",
+                    "-o", str(output)], check=True)
+    resign_with_entitlements(original, output, "com.apple.mount")
+    subprocess.run(["codesign", "--verify", "--strict", str(output)], check=True)
+    if _entitlements(original) != _entitlements(output):
+        raise ValueError("Mount wrapper entitlements differ from the official executable")
+    require_uuid(output)
+
+
 def build(mounted_root: Path, phone_ipsw: Path, source_dir: Path, output_dir: Path,
           *, force: bool = False) -> dict:
     provenance = verify_mounted_phone_os(mounted_root, phone_ipsw)
@@ -40,7 +63,7 @@ def build(mounted_root: Path, phone_ipsw: Path, source_dir: Path, output_dir: Pa
     if sha256(original_user) != USERMANAGERD_STOCK_SHA256:
         raise ValueError("usermanagerd 原件与已审核 23A355 哈希不符")
     input_hashes = {str(path.resolve()): sha256(path) for path in
-                    (mount_source, original_mount, original_user)}
+                    (mount_source, original_mount, original_user, Path(__file__).resolve())}
     sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
     clang = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "clang", "--version"], text=True).splitlines()[0]
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -50,16 +73,13 @@ def build(mounted_root: Path, phone_ipsw: Path, source_dir: Path, output_dir: Pa
     old = load(report_path) if not force else {}
     reusable = (old.get("inputs") == input_hashes and old.get("sdk") == sdk and old.get("clang") == clang
                 and all(path.is_file() and old.get("files", {}).get(path.name, {}).get("sha256") == sha256(path)
-                        for path in (mount_out, user_out)))
+                        for path in (mount_out, user_out))
+                and all(uuid_count(path) == 1 for path in (mount_out, user_out)))
     if not reusable:
         temporary_mount = mount_out.with_name(mount_out.name + ".building")
         temporary_user = user_out.with_name(user_out.name + ".building")
         try:
-            subprocess.run(["xcrun", "--sdk", "iphoneos", "clang", "-target", "arm64e-apple-ios18.0",
-                            "-isysroot", sdk, "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,-no_uuid",
-                            str(mount_source), "-framework", "CoreFoundation", "-framework", "IOKit",
-                            "-o", str(temporary_mount)], check=True)
-            resign_with_entitlements(original_mount, temporary_mount, "com.apple.mount")
+            compile_mount(mount_source, original_mount, temporary_mount, sdk)
             data = bytearray(original_user.read_bytes())
             if data[USERMANAGERD_OFFSET:USERMANAGERD_OFFSET + 4] != USERMANAGERD_ORIGINAL:
                 raise ValueError("usermanagerd 指令前态不符")
@@ -70,6 +90,7 @@ def build(mounted_root: Path, phone_ipsw: Path, source_dir: Path, output_dir: Pa
                 subprocess.run(["codesign", "--verify", "--strict", str(output)], check=True)
                 if _entitlements(source) != _entitlements(output):
                     raise ValueError(f"签名 entitlements 未保留: {output}")
+            require_uuid(temporary_user)
             temporary_mount.replace(mount_out)
             temporary_user.replace(user_out)
         finally:
@@ -79,6 +100,6 @@ def build(mounted_root: Path, phone_ipsw: Path, source_dir: Path, output_dir: Pa
                          "cdhash": get_cdhash(path).hex()} for path in (mount_out, user_out)}
     report = {"inputs": input_hashes, "sdk": sdk, "clang": clang,
               "image_provenance": provenance, "files": files,
-              "device_tested": False, "reused": reusable}
+              "uuid_verified": True, "device_tested": False, "reused": reusable}
     save(report_path, report)
     return report

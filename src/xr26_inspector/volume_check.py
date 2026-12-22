@@ -71,8 +71,11 @@ def inspect(ssh_key: Path, port: int = 2223, timeout: int = 30,
             if result.returncode == 0:
                 volumes = parse_volumes(result.stdout)
                 identity = subprocess.run(["ssh", *options, IDENTITY_COMMAND], capture_output=True,
-                                          text=True, timeout=12, check=True).stdout
-                report = assess(volumes, identity)
+                                          text=True, timeout=12)
+                if identity.returncode != 0:
+                    detail = identity.stderr.strip() or "no stderr captured"
+                    raise RuntimeError(f"Maintenance identity command failed ({identity.returncode}): {detail}")
+                report = assess(volumes, identity.stdout)
                 if raw_roles:
                     def read_block(address: int) -> bytes:
                         command = f"/usr/local/bin/xr26_roleblock read {address}"

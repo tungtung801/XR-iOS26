@@ -36,6 +36,12 @@ class WorkflowTests(unittest.TestCase):
         })
 
     def test_flash_dry_run_never_connects_to_device(self):
+        self._check_dry_run(clean_activation=False)
+
+    def test_clean_flash_dry_run_never_connects_to_device(self):
+        self._check_dry_run(clean_activation=True)
+
+    def _check_dry_run(self, clean_activation):
         with patch.object(workflow, "audit", return_value={
                 "xr": {"sha256": "a"}, "ipad": {"sha256": "b"}, "phone": {"sha256": "c"}}), patch.object(workflow.boot_transport, "validate_maintenance", return_value={
                 "target": {"ECID": 123}}), patch.object(workflow.boot_transport, "validate_disk"), patch.object(
@@ -48,9 +54,15 @@ class WorkflowTests(unittest.TestCase):
                 workflow.ramdisk_deploy, "deploy_fixes", return_value={"complete": True, "total_files": 218}), patch.object(
                 workflow.system_deploy, "USBRemote") as remote:
             result = workflow.flash(self.config, loader=Path("loader"), irecovery=Path("irecovery"),
-                                    ssh_key=Path("key"))
+                                    ssh_key=Path("key"), clean_activation=clean_activation)
         self.assertEqual(result["planned_files"], 218)
         self.assertFalse(result["device_write_performed"])
+        if clean_activation:
+            self.assertEqual(result["activation_mode"], "clean")
+            self.assertNotIn("capture_activation_records", result["steps"])
+            self.assertNotIn("restore_activation_records", result["steps"])
+            self.assertIn("verify_native_system", result["steps"])
+            self.assertIn("leave_activation_to_setup", result["steps"])
         remote.assert_not_called()
 
     def test_ticket_raw_candidates_after_build_without_device_writes(self):
@@ -85,6 +97,15 @@ class WorkflowTests(unittest.TestCase):
                          result["ticket_sha256"]["disk"])
 
     def test_flash_execute_orders_stages_and_saves_checkpoint(self):
+        self._check_flash_execute_order(clean_activation=False)
+
+    def test_clean_flash_never_calls_activation_capture_or_restore(self):
+        save(self.root / "xr26-inspector/flash-state.json", {
+            "completed": ["maintenance_ram_upload"], "device_write_attempted": False,
+            "device_write_performed": False, "failure": {"stage": "capture_activation_records"}})
+        self._check_flash_execute_order(clean_activation=True)
+
+    def _check_flash_execute_order(self, clean_activation):
         order = []
         optional = self.root / "xr26-inspector/h11_stage_v59"
         optional.mkdir(parents=True)
@@ -117,6 +138,8 @@ class WorkflowTests(unittest.TestCase):
             patch.object(workflow.role_apply, "apply", side_effect=step("roles")),
             patch.object(workflow.data_migration, "stage", side_effect=step("migration")),
             patch.object(workflow.service_state, "reconcile", side_effect=step("services")),
+            patch.object(workflow.activation_records, "verify_native_system_only",
+                         side_effect=step("native_system", {"existing_xr26_volumes": [], "read_only": True})),
             patch.object(workflow.activation_records, "capture",
                          side_effect=step("activation_backup", {"files": {}})),
             patch.object(workflow.activation_records, "restore",
@@ -129,8 +152,23 @@ class WorkflowTests(unittest.TestCase):
                 workflow.ramdisk_deploy, "deploy_fixes",
                 side_effect=[{"complete": True, "total_files": 218}, {}]))
             result = workflow.flash(self.config, loader=Path("loader"), irecovery=Path("irecovery"),
-                                    ssh_key=Path("key"), execute=True, maintenance_ready=True)
-        self.assertEqual(order, ["identity", "activation_backup", "volumes", "data", "preboot", "nano", "resources", "overlays", "roles", "migration", "services", "activation_restore"])
+                                    ssh_key=Path("key"), execute=True, maintenance_ready=True,
+                                    clean_activation=clean_activation)
+        expected_order = ["identity", "native_system" if clean_activation else "activation_backup",
+                          "volumes", "data", "preboot", "nano", "resources", "overlays", "roles", "migration", "services"]
+        if not clean_activation:
+            expected_order.append("activation_restore")
+        self.assertEqual(order, expected_order)
+        if clean_activation:
+            self.assertEqual(result["activation_mode"], "clean")
+            self.assertEqual(result["activation_status"], "pending_normal_activation")
+            self.assertNotIn("activation_backup", result)
+            self.assertNotIn("activation_restore", result)
+            self.assertNotIn("capture_activation_records", result["completed"])
+            self.assertNotIn("restore_activation_records", result["completed"])
+            self.assertIn("verify_native_system", result["completed"])
+            self.assertIn("leave_activation_to_setup", result["completed"])
+            self.assertEqual(load(self.root / "xr26-inspector/flash-state.json")["activation_mode"], "clean")
         expected_stages = (self.root / "xr26-inspector/h11_stage", optional,
                            self.root / "xr26-inspector/timing_stage")
         self.assertEqual(deploy.call_args_list[0].kwargs["stage_dirs"], expected_stages)
@@ -146,6 +184,18 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("maintenance_ram_upload", result["completed"])
         self.assertTrue(result["awaiting_pwned_dfu_for_disk_boot"])
         self.assertTrue((self.root / "xr26-inspector/flash-state.json").exists())
+
+    def test_activation_mode_cannot_change_after_possible_writes(self):
+        for prior, requested in (("clean", False), ("preserve", True)):
+            with self.subTest(prior=prior, requested=requested):
+                save(self.root / "xr26-inspector/flash-state.json", {
+                    "activation_mode": prior, "device_write_attempted": True,
+                    "device_write_performed": None})
+                with patch.object(workflow.system_deploy, "USBRemote") as remote:
+                    with self.assertRaisesRegex(ValueError, "Cannot change activation mode"):
+                        workflow.flash(self.config, loader=Path("loader"), irecovery=Path("irecovery"),
+                                       ssh_key=Path("key"), execute=True, clean_activation=requested)
+                    remote.assert_not_called()
 
     def test_source_bundle_firmware_must_match_selected_ipsws(self):
         bundle = self.root / "source-bundle"

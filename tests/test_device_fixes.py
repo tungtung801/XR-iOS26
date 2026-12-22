@@ -7,11 +7,13 @@ from xr26_inspector import device_fixes
 class FakeRemote:
     def __init__(self):
         self.commands = []
+        self.inputs = []
         self.files = {}
         self.native_touch = b"\x30IMG4IM4P" + b"\x00" * 349_970 + b"IM4M"
 
     def run(self, command, data=None, timeout=60):
         self.commands.append(command)
+        self.inputs.append((command, data))
         if data is not None and command.startswith("/bin/cat > "):
             self.files[command.removeprefix("/bin/cat > ")] = data
         if command == "/sbin/mount":
@@ -52,6 +54,11 @@ class DeviceFixesTests(unittest.TestCase):
         self.assertTrue(result["camera_resources_ready"])
         self.assertEqual(result["audio_tunings"]["alias_created"], 4)
         self.assertTrue(result["keychain"]["master_generated"])
+        data_specs = [data for command, data in remote.inputs
+                      if command.startswith("/usr/sbin/mtree -U -e -p /mnt10")
+                      and data and b"xra1n-keychain.master" in data]
+        self.assertEqual(len(data_specs), 1)
+        self.assertIn(b". type=dir uid=501 gid=20 mode=0755\n", data_specs[0])
         self.assertEqual(result["multitouch"]["sha256"], device_fixes.hashlib.sha256(remote.native_touch).hexdigest())
         self.assertEqual(remote.files[device_fixes.SYSTEM_MULTITOUCH], remote.native_touch)
         self.assertEqual(len(remote.files["/mnt10/Keychains/xra1n-keychain.master"]), 32)

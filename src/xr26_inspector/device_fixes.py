@@ -76,8 +76,10 @@ def _initialize_keychain(remote) -> dict:
     remote.run("/usr/sbin/mtree -U -e -p /mnt9/usr/lib >/dev/null", system_spec)
     if remote.run("/usr/sbin/mtree -e -p /mnt9/usr/lib", system_spec).strip():
         raise ValueError("系统 Keychain 标记权限校验失败")
+    # /set applies to the volume root too: do not inherit file permissions
+    # on the XR26-Data root (the official /private/var directory).
     spec = ("/set type=file uid=0 gid=0 mode=0644\n"
-            ". type=dir\n"
+            ". type=dir uid=501 gid=20 mode=0755\n"
             "root type=dir uid=0 gid=0 mode=0750\n"
             "  Library type=dir uid=0 gid=0 mode=0755\n"
             "    .xra1n-keychain size=2\n"

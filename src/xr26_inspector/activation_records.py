@@ -260,6 +260,32 @@ def _unmount(remote, mountpoint: str) -> None:
     remote.run(f"/usr/local/bin/xr26_fastcopy --umount {_q(mountpoint)}", timeout=120)
 
 
+def verify_native_system_only(remote, expected_ecid: int) -> dict:
+    """Verify native System build without mounting or reading native Data."""
+    verify_identity(remote, expected_ecid)
+    volumes, _ = system_deploy._layout(remote)
+    if volumes.get("System") != "/dev/disk1s1" or volumes.get("Data") != "/dev/disk1s2":
+        raise ValueError("Native iOS 18 System/Data volumes do not match the XR layout")
+    entries = system_deploy.parse_mounts(remote.run("/sbin/mount"))
+    if any(source in {"/dev/disk1s1", "/dev/disk1s2"} or target in {
+            NATIVE_SYSTEM_MOUNT, NATIVE_DATA_MOUNT} for source, target, _ in entries):
+        raise ValueError("Native System or Data is already mounted; stop and boot fresh maintenance before retrying")
+    mounted = _mount(remote, "/dev/disk1s1", NATIVE_SYSTEM_MOUNT, readonly=True)
+    if not mounted:
+        raise ValueError("Native System mount changed during preflight; stop and inspect")
+    try:
+        version = plistlib.loads(remote.run_bytes(f"/bin/cat {_q(SYSTEM_VERSION_PATH)}"))
+        expected_version, expected_build = TARGETS["xr"][1:3]
+        if (version.get("ProductVersion") != expected_version
+                or version.get("ProductBuildVersion") != expected_build):
+            raise ValueError("Mounted native System is not the selected iOS 18.7.12 (22H390)")
+    finally:
+        _unmount(remote, NATIVE_SYSTEM_MOUNT)
+    return {"product_version": expected_version, "build_version": expected_build,
+            "native_data_accessed": False, "read_only": True,
+            "existing_xr26_volumes": sorted(name for name in volumes if name.startswith("XR26-"))}
+
+
 def capture(remote, expected_ecid: int, work_root: Path, source_ipsw_sha256: str) -> dict:
     """Capture exact records from native 18.7.12 before any XR26 volume write."""
     if not re.fullmatch(r"[0-9a-f]{64}", source_ipsw_sha256):

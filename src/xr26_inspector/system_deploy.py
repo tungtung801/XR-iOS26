@@ -12,6 +12,7 @@ import re
 import selectors
 import shlex
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -107,35 +108,101 @@ def ensure_mounted(remote, device: str, mount: str, *, readonly: bool = False,
 
 class USBRemote:
     def __init__(self, key: Path, port: int = 2223, *, verify_transfers: bool = True,
-                 udid: str | None = None):
+                 udid: str | None = None, multiplex: bool = False):
         if not key.is_file():
             raise FileNotFoundError(key)
         if udid is not None and not re.fullmatch(r"[A-Za-z0-9-]{8,64}", udid):
             raise ValueError("Invalid explicit USB device UDID")
         self.port = port
         self.udid = udid
-        self.options = build_ssh_opts(key, port)
+        self._base_options = [
+            "ControlPath=none" if option.startswith("ControlPath=") else option
+            for option in build_ssh_opts(key, port)
+        ]
+        self.options = list(self._base_options)
         self.proxy = None
         self.verify_transfers = verify_transfers
+        self.multiplex = multiplex
+        self.multiplex_active = False
+        self._control_dir = None
+
+    def _start_mux(self):
+        # A short, private socket path avoids collisions with other sessions
+        # and the platform's UNIX socket path length limit.
+        self._control_dir = tempfile.TemporaryDirectory(prefix="xr26-ssh-", dir="/tmp")
+        socket = str(Path(self._control_dir.name) / "ctl")
+        self.options = [
+            f"ControlPath={socket}" if option == "ControlPath=none" else option
+            for option in self._base_options
+        ]
+        self.options[-1:-1] = ["-o", "ControlMaster=auto", "-o", "ControlPersist=60"]
+
+    def _stop_mux(self):
+        try:
+            if self._control_dir is not None:
+                try:
+                    subprocess.run(["ssh", "-O", "exit", *self.options],
+                                   capture_output=True, timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+        finally:
+            if self._control_dir is not None:
+                self._control_dir.cleanup()
+                self._control_dir = None
+            self.options = list(self._base_options)
+            self.multiplex_active = False
+
+    def _probe(self):
+        return subprocess.run(["ssh", *self.options, "echo XR26_SSH_READY"],
+                              capture_output=True, text=True, timeout=12)
 
     def __enter__(self):
+        if self.proxy is not None:
+            raise RuntimeError("USBRemote is already open")
         udid = self.udid or select_usbmux_device()
         self.proxy = subprocess.Popen(["iproxy", "-u", udid, f"{self.port}:22"],
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         last_error = "no SSH response"
         try:
-            for _ in range(30):
+            if self.multiplex:
                 try:
-                    probe = subprocess.run(["ssh", *self.options, "echo XR26_SSH_READY"],
-                                           capture_output=True, text=True, timeout=12)
+                    self._start_mux()
+                except OSError:
+                    self._stop_mux()
+            for _ in range(30):
+                if self.proxy.poll() is not None:
+                    last_error = "iproxy exited before SSH readiness"
+                    break
+                try:
+                    probe = self._probe()
                 except subprocess.TimeoutExpired:
                     last_error = "SSH connection attempt timed out"
+                    if self._control_dir is not None:
+                        self._stop_mux()
                     continue
-                if probe.returncode == 0 and "XR26_SSH_READY" in probe.stdout:
-                    return self
-                last_error = probe.stderr.strip() or f"SSH exit code {probe.returncode}"
                 if self.proxy.poll() is not None:
+                    last_error = "iproxy exited during SSH readiness"
                     break
+                if probe.returncode == 0 and probe.stdout.strip() == "XR26_SSH_READY":
+                    if self._control_dir is not None:
+                        try:
+                            check = subprocess.run(["ssh", "-O", "check", *self.options],
+                                                   capture_output=True, timeout=5)
+                            self.multiplex_active = check.returncode == 0
+                        except (OSError, subprocess.TimeoutExpired):
+                            self.multiplex_active = False
+                        if not self.multiplex_active:
+                            # A read-only readiness probe is the only command
+                            # that is retried when falling back to plain SSH.
+                            self._stop_mux()
+                            continue
+                    if self.proxy.poll() is None:
+                        return self
+                    last_error = "iproxy exited during SSH readiness"
+                    break
+                last_error = probe.stderr.strip() or f"SSH exit code {probe.returncode}"
+                if self._control_dir is not None:
+                    self._stop_mux()
                 time.sleep(1)
             raise TimeoutError(f"Maintenance USB SSH unavailable for {udid}: {last_error}")
         except BaseException:
@@ -143,14 +210,18 @@ class USBRemote:
             raise
 
     def __exit__(self, *_):
-        if self.proxy is not None:
-            self.proxy.terminate()
-            try:
-                self.proxy.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                self.proxy.kill()
-                self.proxy.wait()
-            self.proxy = None
+        try:
+            self._stop_mux()
+        finally:
+            if self.proxy is not None:
+                if self.proxy.poll() is None:
+                    self.proxy.terminate()
+                try:
+                    self.proxy.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    self.proxy.kill()
+                    self.proxy.wait()
+                self.proxy = None
 
     def run(self, command: str, data: bytes | None = None, timeout: int = 60) -> str:
         if data is None and "xr26_fastcopy --sync-tree " in command:

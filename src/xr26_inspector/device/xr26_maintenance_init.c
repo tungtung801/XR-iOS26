@@ -166,6 +166,11 @@ int main(int argc,char **argv) {
         printf("XRDIAG_STOP root is not verified as a memory disk; SSH not started\n");
         for(;;)sleep(60);
     }
+    /* USB discovery must not depend on the synchronous RAM-root remount
+     * or SSH setup. Keep the verified memory-disk guard above this spawn. */
+    char *usbargs[]={"/usr/local/bin/xrdiag","--usb-worker",NULL};
+    pid_t usbchild=0;int usberr=posix_spawn(&usbchild,usbargs[0],NULL,NULL,usbargs,environ);
+    printf("XRDIAG_USB_WORKER_SPAWN rc=%d pid=%d\n",usberr,usbchild);
     ram_log=fopen("/private/var/log/xrdiag.log","a");
     printf("XRDIAG_RAM_ROOT source=%s type=%s readonly=%d\n",root.f_mntfromname,root.f_fstypename,!!(root.f_flags&MNT_RDONLY));
     if(!ram_log)printf("XRDIAG_RAM_LOG unavailable errno=%d; UART remains active\n",errno);
@@ -188,9 +193,6 @@ int main(int argc,char **argv) {
         int surveyerr=posix_spawn(&surveychild,surveyargs[0],NULL,NULL,surveyargs,environ);
         printf("XRDIAG_IO_SURVEY_SPAWN rc=%d pid=%d\n",surveyerr,surveychild);
     }
-    char *usbargs[]={"/usr/local/bin/xrdiag","--usb-worker",NULL};
-    pid_t usbchild=0;int usberr=posix_spawn(&usbchild,usbargs[0],NULL,NULL,usbargs,environ);
-    printf("XRDIAG_USB_WORKER_SPAWN rc=%d pid=%d\n",usberr,usbchild);
     printf("XRDIAG_DONE test=%s status=diagnostics-emitted usb-spawn=%d ssh-spawn=%d\n",test?test:"unspecified",usberr,err);
     for(unsigned int n=0;;n++) {
         if(child>0) { int status=0; if(waitpid(child,&status,WNOHANG)==child) {

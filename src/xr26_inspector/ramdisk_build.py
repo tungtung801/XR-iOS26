@@ -84,7 +84,7 @@ def _build_c_tool(source: Path, entitlements: Path, output: Path,
     temporary = output.with_name(output.name + ".building")
     try:
         cmd = ["xcrun", "--sdk", "iphoneos", "clang", "-target", "arm64-apple-ios12.0",
-               "-isysroot", sdk, opt, "-Wall", "-Wextra", "-Werror", "-Wl,-no_uuid",
+               "-isysroot", sdk, opt, "-Wall", "-Wextra", "-Werror",
                str(source)]
         for fw in frameworks:
             cmd.extend(["-framework", fw])
@@ -97,6 +97,9 @@ def _build_c_tool(source: Path, entitlements: Path, output: Path,
         arch = subprocess.check_output(["lipo", "-archs", str(temporary)], text=True).split()
         if arch != ["arm64"]:
             raise ValueError(f"{output.name} has the wrong architecture: {arch}")
+        load_commands = subprocess.check_output(["otool", "-l", str(temporary)], text=True)
+        if len(re.findall(r"(?m)^\s*cmd LC_UUID\s*$", load_commands)) != 1:
+            raise ValueError(f"{output.name} must contain exactly one LC_UUID load command")
         temporary.replace(output)
     finally:
         temporary.unlink(missing_ok=True)

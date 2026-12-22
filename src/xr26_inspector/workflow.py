@@ -250,8 +250,15 @@ def finalize_raw_candidates(config: dict, ticket: Path, img4_tool: Path) -> dict
 
 def flash(config: dict, *, loader: Path, irecovery: Path, ssh_key: Path,
           execute: bool = False, maintenance_ready: bool = False,
-          serial: Path | None = None, verify_transfers: bool = False) -> dict:
+          serial: Path | None = None, verify_transfers: bool = False,
+          clean_activation: bool = False) -> dict:
     root = Path(config["workspace"]) / "xr26-inspector"
+    activation_mode = "clean" if clean_activation else "preserve"
+    previous = load(root / "flash-state.json") if execute else {}
+    previous_writes_possible = bool(previous and (previous.get("device_write_attempted")
+                                                  or previous.get("device_write_performed") is not False))
+    if previous_writes_possible and previous.get("activation_mode", "preserve") != activation_mode:
+        raise ValueError("Cannot change activation mode after possible persistent writes; resume with the original mode")
     custom = load(root / "make-custom.json")
     if custom.get("offline_prepared") is not True:
         raise ValueError("请先运行 make-custom 并完成离线构建")
@@ -264,6 +271,9 @@ def flash(config: dict, *, loader: Path, irecovery: Path, ssh_key: Path,
     disk = Path(custom.get("disk_candidate") or root / "boot-candidate-v59")
     maintenance_proof = boot_transport.validate_maintenance(maintenance, hash_payloads=False)
     boot_transport.validate_disk(disk, hash_payloads=False)
+    target_ecid = f"{maintenance_proof['target']['ECID']:016X}"
+    if previous_writes_possible and previous.get("maintenance_target_ecid", target_ecid) != target_ecid:
+        raise ValueError("Cannot resume a previous installation for a different target device")
     image_paths = {name: Path(path) for name, path in custom["images"].items()}
     plan = system_plan.plan_images(config, {kind: image_paths[kind] for kind in system_plan.TARGETS},
                                    root / "system-plan.json", reuse_prepared=True,
@@ -289,16 +299,20 @@ def flash(config: dict, *, loader: Path, irecovery: Path, ssh_key: Path,
         stage_dirs=stage_dirs, verify_asset_hashes=False)
     if not preview["complete"]:
         raise ValueError("兼容产物部署清单不完整: " + "; ".join(preview["missing"] + preview["problems"]))
-    steps = ["maintenance_ram_upload", "capture_activation_records", "populate_xr26_volumes",
+    initial_activation_step = "verify_native_system" if clean_activation else "capture_activation_records"
+    final_activation_step = "leave_activation_to_setup" if clean_activation else "restore_activation_records"
+    steps = ["maintenance_ram_upload", initial_activation_step, "populate_xr26_volumes",
              "prepare_xr26_data", "prepare_preboot", "stage_xr_resources",
-             "stage_boot_overlays", "apply_data_roles", "restore_activation_records",
+             "stage_boot_overlays", "apply_data_roles", final_activation_step,
              "deploy_runtime_and_assets", "reboot"]
     state = {"steps": steps, "planned_files": preview["total_files"],
+             "activation_mode": activation_mode,
              "transfer_verification": "sha384" if verify_transfers else "size",
-             "maintenance_target_ecid": f"{maintenance_proof['target']['ECID']:016X}",
+             "maintenance_target_ecid": target_ecid,
              "maintenance_candidate_sha256": (sha256(maintenance / "ticketed/packaging.json")
                                                if (maintenance / "ticketed/packaging.json").is_file() else None),
-             "device_write_performed": False, "device_write_attempted": False,
+             "device_write_performed": previous.get("device_write_performed") if previous_writes_possible else False,
+             "device_write_attempted": previous_writes_possible,
              "completed": [], "boot_result": "unknown"}
     if not execute:
         return state
@@ -309,21 +323,30 @@ def flash(config: dict, *, loader: Path, irecovery: Path, ssh_key: Path,
         state["completed"].append("maintenance_ram_upload")
         save(root / "flash-state.json", state)
     with system_deploy.USBRemote(ssh_key, verify_transfers=verify_transfers) as remote:
-        _stage_progress(2, len(steps), "Backing up same-device iOS 18 activation records")
+        _stage_progress(2, len(steps), "Verifying native System read-only (clean activation)" if clean_activation
+                        else "Backing up same-device iOS 18 activation records")
         role_apply.verify_identity(remote, maintenance_proof["target"]["ECID"])
         if maintenance_ready:
             state["completed"].append("maintenance_ram_upload")
             state["resumed_over_ssh"] = True
         try:
-            state["activation_backup"] = activation_records.capture(
-                remote, maintenance_proof["target"]["ECID"], root,
-                custom["ipsw_sha256"]["xr"])
+            if clean_activation:
+                state["native_system_baseline"] = activation_records.verify_native_system_only(
+                    remote, maintenance_proof["target"]["ECID"])
+                if (state["native_system_baseline"]["existing_xr26_volumes"]
+                        and not (previous_writes_possible and previous.get("activation_mode") == "clean"
+                                 and previous.get("maintenance_target_ecid") == target_ecid)):
+                    raise ValueError("Existing XR26 volumes lack a matching clean-mode installation checkpoint; refuse to reuse")
+            else:
+                state["activation_backup"] = activation_records.capture(
+                    remote, maintenance_proof["target"]["ECID"], root,
+                    custom["ipsw_sha256"]["xr"])
         except BaseException as error:
-            state["failure"] = {"stage": "capture_activation_records",
+            state["failure"] = {"stage": initial_activation_step,
                                 "type": type(error).__name__, "message": str(error)}
             save(root / "flash-state.json", state)
             raise
-        state["completed"].append("capture_activation_records")
+        state["completed"].append(initial_activation_step)
         save(root / "flash-state.json", state)
 
         _stage_progress(3, len(steps), "Checking device identity and populating XR26 volumes")
@@ -394,17 +417,21 @@ def flash(config: dict, *, loader: Path, irecovery: Path, ssh_key: Path,
         remote.run("/sbin/fsck_apfs -q -y /dev/disk1s12", timeout=1200)
         state["completed"].append("apply_data_roles")
         save(root / "flash-state.json", state)
-        _stage_progress(9, len(steps), "Restoring activation files to XR26-Data")
-        try:
-            state["activation_restore"] = activation_records.restore(
-                remote, maintenance_proof["target"]["ECID"], root,
-                custom["ipsw_sha256"]["xr"])
-        except BaseException as error:
-            state["failure"] = {"stage": "restore_activation_records",
-                                "type": type(error).__name__, "message": str(error)}
-            save(root / "flash-state.json", state)
-            raise
-        state["completed"].append("restore_activation_records")
+        if clean_activation:
+            _stage_progress(9, len(steps), "Leaving activation to normal Apple setup; no records restored")
+            state["activation_status"] = "pending_normal_activation"
+        else:
+            _stage_progress(9, len(steps), "Restoring activation files to XR26-Data")
+            try:
+                state["activation_restore"] = activation_records.restore(
+                    remote, maintenance_proof["target"]["ECID"], root,
+                    custom["ipsw_sha256"]["xr"])
+            except BaseException as error:
+                state["failure"] = {"stage": final_activation_step,
+                                    "type": type(error).__name__, "message": str(error)}
+                save(root / "flash-state.json", state)
+                raise
+        state["completed"].append(final_activation_step)
         save(root / "flash-state.json", state)
     _stage_progress(10, len(steps), "Deploying runtime libraries, components, and A12 assets")
     ramdisk_deploy.deploy_fixes(tccd_dir=root, ssh_key=ssh_key, dry_run=False,

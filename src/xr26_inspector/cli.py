@@ -5,7 +5,7 @@ import subprocess
 import zipfile
 from pathlib import Path
 
-from . import apfs_role, asset_repair, asset_stage, boot, boot_candidate, boot_lineage, boot_overlays, boot_transport, bootchain_build, components_build, data_prepare, device_check, device_fixes, disk_ssh, image_extract, image_mount, keybagd_repair, maintenance_candidate, preboot_prepare, ramdisk_deploy, role_apply, role_helper_build, role_plan, runtime_build, service_repair, source_boot, system_deploy, system_plan, ticket_fetch, ticketed_candidate, trustcache, userland_repair, volume_check, workflow
+from . import apfs_role, asset_repair, asset_stage, boot, boot_candidate, boot_lineage, boot_overlays, boot_transport, bootchain_build, components_build, data_prepare, data_root_repair, device_check, device_fixes, disk_ssh, image_extract, image_mount, keybagd_repair, maintenance_candidate, mount_repair, preboot_prepare, ramdisk_deploy, role_apply, role_helper_build, role_plan, runtime_build, service_repair, source_boot, system_deploy, system_plan, ticket_fetch, ticketed_candidate, trustcache, userland_repair, volume_check, workflow
 from .config import CONFIG, HOME, TARGETS, firmware_folder, load, save, settings
 from .env_check import check
 from .env_check import _which
@@ -258,6 +258,9 @@ def ssh_private_key_path(config: dict, explicit: Path | None) -> Path:
 
 
 def print_activation_restore(state: dict) -> None:
+    if state.get("activation_mode") == "clean":
+        print("Clean activation mode: no native activation records captured or restored. Normal Apple activation remains required.")
+        return
     backup = state.get("activation_backup")
     restored = state.get("activation_restore")
     if not isinstance(backup, dict) or not isinstance(restored, dict):
@@ -272,7 +275,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="iOS 26.0.1 for iPhone XR (N841AP) CLI")
     parser.add_argument(
         "action", nargs="?", default="menu",
-        choices=["menu", "make-custom", "flash", "resume", "env", "configure", "prepare", "ramdisk", "install", "boot", "adopt", "verify", "full", "build-runtime", "stage-assets", "device", "trustcache", "build-components", "extract-image", "prepare-offline", "boot-candidate", "finalize-candidate", "system-plan", "volume-check", "populate-volumes", "apfs-role-audit", "plan-data-role", "build-role-helper", "maintenance-candidate", "finalize-maintenance", "boot-maintenance-candidate", "boot-disk-candidate", "apply-data-role", "prepare-data", "prepare-preboot", "audit-boot-lineage", "stage-device-fixes", "stage-boot-overlays", "fetch-ticket", "stage-boot-source", "repair-userland", "repair-services", "repair-assets", "repair-keybagd"],
+        choices=["menu", "make-custom", "flash", "resume", "env", "configure", "prepare", "ramdisk", "install", "boot", "adopt", "verify", "full", "build-runtime", "stage-assets", "device", "trustcache", "build-components", "extract-image", "prepare-offline", "boot-candidate", "finalize-candidate", "system-plan", "volume-check", "populate-volumes", "apfs-role-audit", "plan-data-role", "build-role-helper", "maintenance-candidate", "finalize-maintenance", "boot-maintenance-candidate", "boot-disk-candidate", "apply-data-role", "prepare-data", "prepare-preboot", "audit-boot-lineage", "stage-device-fixes", "stage-boot-overlays", "fetch-ticket", "stage-boot-source", "repair-userland", "repair-services", "repair-assets", "repair-keybagd", "repair-mount", "repair-data-root"],
     )
     parser.add_argument("--firmware-dir", "--source", dest="source", type=Path, help="Directory containing the three official IPSWs")
     parser.add_argument("--existing-bundle", type=Path, help="Existing boot bundle for adopt or legacy commands")
@@ -310,6 +313,7 @@ def main(argv=None):
     parser.add_argument("--force", action="store_true", help="Ignore cached verification results")
     parser.add_argument("--execute", action="store_true", help="Perform device writes or boot; default is dry-run")
     parser.add_argument("--maintenance-ready", action="store_true", help="Resume over SSH in an already booted maintenance environment")
+    parser.add_argument("--clean-activation", action="store_true", help="Verify native System but do not copy activation records; require normal Apple activation (flash/full/resume)")
     parser.add_argument("--verify-transfers", action="store_true", help="Opt in to full image readback hashes during transfer and resume")
     parser.add_argument("--boot-after-install", action="store_true", help="Prompt for pwned DFU and attempt disk boot after installation")
     parser.add_argument("--serial", type=str, default="/dev/cu.usbserial-A507BMX4", help="Optional DCSD serial device")
@@ -441,7 +445,7 @@ def main(argv=None):
                     state = workflow.flash(cfg, loader=args.loader or Path(_which("usbliter8ctl")),
                         irecovery=args.irecovery_tool or Path(_which("irecovery")), ssh_key=key,
                         execute=args.execute, maintenance_ready=args.maintenance_ready,
-                        verify_transfers=args.verify_transfers,
+                        verify_transfers=args.verify_transfers, clean_activation=args.clean_activation,
                         serial=Path(args.serial) if args.capture_serial else None)
                     if args.execute:
                         print_activation_restore(state)
@@ -452,6 +456,7 @@ def main(argv=None):
                     raise ValueError("Run make-custom first")
                 key = ssh_private_key_path(cfg, args.ssh_key)
                 do_exec = action == "resume" or args.execute or (menu and ask_yes(
+                    "Execute clean installation requiring normal Apple activation?" if args.clean_activation else
                     "Execute installation with private same-device activation backup and restore?"))
                 resume_maintenance = action == "resume" or args.maintenance_ready
                 if action == "resume":
@@ -506,7 +511,7 @@ def main(argv=None):
                 state = workflow.flash(cfg, loader=loader,
                     irecovery=irecovery, ssh_key=key,
                     execute=do_exec, maintenance_ready=resume_maintenance,
-                    verify_transfers=args.verify_transfers,
+                    verify_transfers=args.verify_transfers, clean_activation=args.clean_activation,
                     serial=Path(args.serial) if args.capture_serial else None)
                 if do_exec:
                     print_activation_restore(state)
@@ -767,6 +772,23 @@ def main(argv=None):
                 else:
                     print(f"Asset repair plan: {result['gpu_new_count']} GPU files, "
                           f"{len(result['timing_files'])} timing profiles; no device writes")
+            elif action == "repair-data-root":
+                cfg = settings(CONFIG)
+                if not cfg:
+                    raise ValueError("Configure the installed XR26 workspace first")
+                key = ssh_private_key_path(cfg, args.ssh_key)
+                result = data_root_repair.repair(cfg, key, execute=args.execute)
+                print(f"XR26-Data root metadata: {result}")
+            elif action == "repair-mount":
+                cfg = settings(CONFIG)
+                if not cfg:
+                    raise ValueError("Configure the existing XR26 workspace first")
+                key = ssh_private_key_path(cfg, args.ssh_key)
+                result = mount_repair.repair(cfg, key,
+                    args.ipsw_tool or Path(_which("ipsw")), args.img4_tool or Path(_which("img4")),
+                    execute=args.execute)
+                status = "completed" if args.execute else "dry-run passed"
+                print(f"Mount repair {status}: {result}")
             elif action == "repair-keybagd":
                 cfg = settings(CONFIG)
                 if not cfg:

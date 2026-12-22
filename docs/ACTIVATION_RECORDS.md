@@ -17,3 +17,9 @@ Activation records can include device, carrier and account-related data. Keep th
 The feature copies local state from one XR. It does not create or modify an Apple activation response, remove Activation Lock, or guarantee that Apple's activation service will accept the records on iOS 26.0.1. That outcome still depends on Apple's server-side validation and the compatibility of the records with the newer operating system.
 
 `repair-userland` does not capture or restore activation files. This flow is part of `flash` so capture runs before the first XR26 volume write and restore runs before the first iOS 26 boot.
+
+## Explicit clean activation mode
+
+`flash --clean-activation` is a dry-run preview of an alternate installation mode. With `--execute`, it verifies the same-device identity and native iOS 18 System version read-only, without mounting native Data to copy activation records. It does not restore any of the five files, suppress Setup Assistant, or authorize the device. Normal Apple Account and activation checks remain required; activation may fail on unsupported hardware.
+
+Start from a fresh maintenance session after any timed-out mount. Use `--clean-activation` again on every resume of a clean-mode installation. The installer refuses to switch modes after possible persistent writes and refuses to reuse XR26 volumes without a matching clean-mode checkpoint. Native APFS role and Preboot changes still occur in the installation itself; this mode is not a data-preservation guarantee. No firmware rebuild is needed for this host-side workflow option.

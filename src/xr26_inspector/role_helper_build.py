@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import plistlib
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -26,7 +27,7 @@ def build_helper(source_dir: Path, output_dir: Path, *, force: bool = False) -> 
         raise FileNotFoundError("缺少 ldid")
     sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
     clang = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "clang", "--version"], text=True).splitlines()[0]
-    inputs = {str(path.resolve()): sha256(path) for path in (source, entitlements)}
+    inputs = {str(path.resolve()): sha256(path) for path in (source, entitlements, Path(__file__).resolve())}
     output_dir.mkdir(parents=True, exist_ok=True)
     output = output_dir / "xr26_roleblock"
     report_path = output_dir / "build.json"
@@ -37,7 +38,7 @@ def build_helper(source_dir: Path, output_dir: Path, *, force: bool = False) -> 
     temporary = output.with_name(output.name + ".building")
     try:
         subprocess.run(["xcrun", "--sdk", "iphoneos", "clang", "-target", "arm64-apple-ios18.0",
-                        "-isysroot", sdk, "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,-no_uuid",
+                        "-isysroot", sdk, "-O2", "-Wall", "-Wextra", "-Werror",
                         "-framework", "IOKit", "-framework", "CoreFoundation",
                         str(source), "-o", str(temporary)], check=True)
         subprocess.run([ldid, "-S" + str(entitlements), str(temporary)], check=True)
@@ -47,6 +48,9 @@ def build_helper(source_dir: Path, output_dir: Path, *, force: bool = False) -> 
         archs = subprocess.check_output(["lipo", "-archs", str(temporary)], text=True).split()
         if archs != ["arm64"]:
             raise ValueError(f"维护工具架构不符: {archs}")
+        load_commands = subprocess.check_output(["otool", "-l", str(temporary)], text=True)
+        if len(re.findall(r"(?m)^\s*cmd LC_UUID\s*$", load_commands)) != 1:
+            raise ValueError("Maintenance APFS helper must contain exactly one LC_UUID load command")
         temporary.replace(output)
     finally:
         temporary.unlink(missing_ok=True)
